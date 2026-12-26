@@ -7,3 +7,5 @@ sentence-transformers
 faiss-cpu
 notebook
 streamlit
+
+yt-dlp

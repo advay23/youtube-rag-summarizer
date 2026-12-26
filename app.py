@@ -1,5 +1,7 @@
 """Web interface for the YouTube RAG pipeline. Run with: streamlit run app.py"""
+import json
 import re
+from pathlib import Path
 
 import streamlit as st
 from langchain_community.vectorstores import FAISS
@@ -9,6 +11,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_ollama import ChatOllama
 from youtube_transcript_api import YouTubeTranscriptApi
+from yt_dlp import YoutubeDL
 
 PROMPT = ChatPromptTemplate.from_messages([
     ("system",
@@ -58,12 +61,42 @@ def load_models():
     return embeddings, PROMPT | llm | StrOutputParser()
 
 
-@st.cache_resource(show_spinner="Reading the video's captions...")
-def build_index(video_id):
-    transcript = YouTubeTranscriptApi().fetch(
-        video_id, languages=["en", "en-US", "en-GB", "en-IN"]
-    ).to_raw_data()
-    return FAISS.from_documents(chunk_transcript(transcript), load_models()[0])
+def get_transcript(video_id):
+    # Saved to disk, so each video is only requested from YouTube once
+    cache = Path("transcripts") / f"{video_id}.json"
+    if not cache.exists():
+        data = YouTubeTranscriptApi().fetch(
+            video_id, languages=["en", "en-US", "en-GB", "en-IN"]
+        ).to_raw_data()
+        cache.parent.mkdir(exist_ok=True)
+        cache.write_text(json.dumps(data))
+    return json.loads(cache.read_text())
+
+
+@st.cache_data(show_spinner="Reading the playlist...", ttl=3600)
+def list_playlist(link):
+    with YoutubeDL({"extract_flat": True, "quiet": True}) as ydl:
+        info = ydl.extract_info(link, download=False)
+    return [(e["id"], e.get("title") or e["id"]) for e in info.get("entries") or [] if e]
+
+
+@st.cache_resource(show_spinner="Reading the captions...")
+def build_index(videos):
+    """videos is a tuple of (video_id, title). Returns the index and the skipped videos."""
+    chunks, skipped = [], []
+    for video_id, title in videos:
+        try:
+            docs = chunk_transcript(get_transcript(video_id))
+        except Exception as error:
+            skipped.append((title, type(error).__name__))
+            continue
+        for d in docs:
+            d.metadata.update(video_id=video_id, title=title)
+        chunks += docs
+    if not chunks:
+        reasons = ", ".join(sorted({reason for _, reason in skipped})) or "no videos found"
+        raise RuntimeError(f"No captions could be loaded ({reasons}).")
+    return FAISS.from_documents(chunks, load_models()[0]), skipped
 
 
 def clock(seconds):
@@ -81,22 +114,38 @@ def citation_warning(answer, docs):
     return None
 
 
-st.title("Lecture Librarian")
-link = st.text_input("YouTube link")
+st.title("LectureLibrarian")
+mode = st.radio("What do you want to paste?", ["Video link", "Playlist link"], horizontal=True)
+
+if mode == "Playlist link":
+    link = st.text_input("YouTube playlist link")
+    limit = st.number_input("Videos to search (from the start of the playlist)", 1, 50, 10)
+else:
+    link = st.text_input("YouTube video link")
 
 if link:
-    video_id = get_video_id(link)
     try:
-        store = build_index(video_id)
+        if mode == "Playlist link":
+            videos = list_playlist(link)[:limit]
+        else:
+            video_id = get_video_id(link)
+            videos = [(video_id, "This video")]
+        store, skipped = build_index(tuple(videos))
     except Exception as error:
-        st.error(f"Could not load this video: {error}")
+        st.error(f"Could not load this link: {error}")
         st.stop()
+
+    if mode == "Playlist link":
+        st.caption(f"Searching {len(videos) - len(skipped)} of {len(videos)} videos")
+    for title, reason in skipped:
+        st.caption(f"Skipped: {title} ({reason})")
 
     question = st.text_input("Your question")
     if question:
         chain = load_models()[1]
         docs = store.similarity_search(question, k=4)
         context = "\n\n".join(
+            f"Video: {d.metadata['title']}\n"
             f"({d.metadata['start_time']} - {d.metadata['end_time']}) {d.page_content}"
             for d in sorted(docs, key=lambda d: d.metadata["start_time"])
         )
@@ -110,14 +159,15 @@ if link:
         if warning:
             st.warning(warning)
 
+        top = docs[0].metadata
+        st.subheader(f"Best match: {top['title']} at {clock(top['start_time'])}")
+        st.video(f"https://www.youtube.com/watch?v={top['video_id']}", start_time=int(top["start_time"]))
+
         st.subheader("Sources")
-        best = docs[0].metadata["start_time"]
-        st.video(f"https://www.youtube.com/watch?v={video_id}", start_time=int(best))
         for d in docs:
-            start, end = d.metadata["start_time"], d.metadata["end_time"]
-            st.markdown(
-                f"[{clock(start)} to {clock(end)}](https://youtu.be/{video_id}?t={int(start)}) "
-                f"({start} - {end})"
-            )
+            m = d.metadata
+            start, end = m["start_time"], m["end_time"]
+            url = f"https://youtu.be/{m['video_id']}?t={int(start)}"
+            st.markdown(f"**{m['title']}**: [{clock(start)} to {clock(end)}]({url}) ({start} - {end})")
             with st.expander("Show transcript"):
                 st.write(d.page_content)

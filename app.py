@@ -81,7 +81,7 @@ def citation_warning(answer, docs):
     return None
 
 
-st.title("Ask a YouTube video")
+st.title("Lecture Librarian")
 link = st.text_input("YouTube link")
 
 if link:

@@ -6,3 +6,4 @@ langchain-ollama
 sentence-transformers
 faiss-cpu
 notebook
+streamlit
